@@ -1,0 +1,1868 @@
+========== ROOT package.json ==========
+{
+  "name": "codecafe",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^13.5.0",
+    "axios": "^0.27.2",
+    "prop-types": "^15.7.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^6.2.1",
+    "react-scripts": "5.0.1",
+    "web-vitals": "^2.1.4"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build",
+    "test": "react-scripts test",
+    "eject": "react-scripts eject"
+  },
+  "proxy": "http://localhost:3030",
+  "eslintConfig": {
+    "extends": [
+      "react-app",
+      "react-app/jest"
+    ]
+  },
+  "browserslist": {
+    "production": [
+      ">0.2%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
+  }
+}
+
+========== BACKEND package.json ==========
+{
+  "name": "rest-api",
+  "version": "0.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node app.js",
+    "dev": "nodemon app.js",
+    "lint": "eslint . --max-warnings=0"
+  },
+  "author": "",
+  "license": "BSD-2-Clause",
+  "eslintConfig": {
+    "extends": [
+      "airbnb-base"
+    ],
+    "rules": {
+      "no-console": "off"
+    }
+  },
+  "husky": {
+    "hooks": {
+      "pre-commit": "npm run lint"
+    }
+  },
+  "dependencies": {
+    "body-parser": "1.19.0",
+    "cookie-parser": "1.4.5",
+    "express": "4.17.1",
+    "jsonwebtoken": "8.5.1",
+    "ws": "7.4.0"
+  },
+  "devDependencies": {
+    "eslint": "^7.17.0",
+    "eslint-config-airbnb-base": "^14.2.1",
+    "eslint-plugin-import": "^2.22.1",
+    "husky": "^4.3.0",
+    "nodemon": "2.0.6"
+  }
+}
+
+========== FILE: code-cafe-backend/app.js ==========
+const express = require('express');
+const http = require('http');
+const bodyParser = require('body-parser');
+const cookieParser = require('cookie-parser');
+
+const config = require('./config');
+const routes = require('./routes');
+const webSocketServer = require('./webSocketServer');
+
+const app = express();
+const { port } = config;
+
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+app.use(cookieParser());
+
+// Basic logging middleware
+app.use((req, res, next) => {
+  console.log(`Accessing ${req.path}`);
+  next();
+});
+
+app.get('/', (req, res) => {
+  res.json({ message: 'Hi!' });
+});
+
+app.use('/', routes);
+
+// 4 params are required for the error handler even though we don't use them all
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).send('Something broke!');
+});
+
+const server = http.createServer(app);
+
+server.on('upgrade', (request, socket, head) => {
+  // Skip auth since we don't have the cookie and would have to reconfigure the proxy to get it
+  // const user = getUser(request);
+  // if (user?.access !== 'associate') {
+  webSocketServer.handleUpgrade(request, socket, head, (ws) => {
+    webSocketServer.emit('connection', ws, request);
+  });
+  // } else {
+  //     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+  //     socket.destroy();
+  // }
+});
+
+server.listen(port, () => {
+  console.log(`Listening on http://localhost:${port}`);
+});
+
+
+========== FILE: code-cafe-backend/config.js ==========
+module.exports = {
+  cookieName: 'coffeeJWT',
+  port: 3030,
+  secret: 'bnr-secret-sauce', // in a real app this would be in a .env file/environment variable or other safe place
+};
+
+
+========== FILE: code-cafe-backend/data/orders.js ==========
+let orders = [];
+let orderId = 1;
+
+const validateOrder = (order) => {
+  if (!order) {
+    return { error: 'Missing body', valid: false };
+  }
+  if (typeof order.name !== 'string' || !order.name.trim()) {
+    return { error: 'Invalid Name', valid: false };
+  }
+  if (!order.zipCode || !/^[0-9]{5}$/i.test(order.zipCode)) {
+    return { error: 'Invalid Zip Code', valid: false };
+  }
+  if (order.zipCode === '99999') {
+    return { error: "We don't ship to 99999.", valid: false };
+  }
+  if (!Array.isArray(order.items) || order.items.length === 0) {
+    return { error: 'You must order at least one item.', valid: false };
+  }
+  return { valid: true };
+};
+
+const createOrder = (order) => {
+  const result = validateOrder(order);
+  if (!result.valid) {
+    return { success: false, ...result };
+  }
+
+  const id = `${orderId}`;
+  orderId += 1;
+  const newOrder = {
+    id,
+    name: order.name,
+    phone: order.phone,
+    zipCode: order.zipCode,
+    items: order.items,
+  };
+  orders.push(newOrder);
+
+  return { success: true };
+};
+
+const deleteOrders = () => {
+  orders = [];
+};
+
+const deleteOrder = (id) => {
+  orders = orders.filter((order) => order.id !== id);
+};
+
+const editOrder = (id, editedOrder) => {
+  const result = validateOrder(editedOrder);
+  if (!result.valid) {
+    return { success: false, ...result };
+  }
+
+  orders = orders.map((order) => (order.id === id ? {
+    ...order,
+    items: editedOrder.items,
+    name: editedOrder.name,
+    phone: editedOrder.phone,
+    zipCode: editedOrder.zipCode,
+  } : order));
+
+  return { success: true, order: orders.find((order) => order.id === id) };
+};
+
+const getOrders = () => orders;
+
+module.exports = {
+  createOrder,
+  deleteOrders,
+  deleteOrder,
+  editOrder,
+  getOrders,
+  validateOrder,
+};
+
+
+========== FILE: code-cafe-backend/middleware/authMiddleware.js ==========
+const jwt = require('jsonwebtoken');
+
+const { cookieName, secret } = require('../config');
+
+module.exports = (req, res, next) => {
+  const cookie = req.cookies[cookieName];
+  let user = {};
+  if (cookie) {
+    try {
+      user = jwt.verify(cookie, secret, { algorithm: 'HS256' });
+    } catch (error) {
+      console.log('User Validation Error', error);
+    }
+  }
+  if (user && user.access === 'associate') {
+    next();
+  } else {
+    res.status(401).send('Unauthorized');
+  }
+};
+
+
+========== FILE: code-cafe-backend/package.json ==========
+{
+  "name": "rest-api",
+  "version": "0.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node app.js",
+    "dev": "nodemon app.js",
+    "lint": "eslint . --max-warnings=0"
+  },
+  "author": "",
+  "license": "BSD-2-Clause",
+  "eslintConfig": {
+    "extends": [
+      "airbnb-base"
+    ],
+    "rules": {
+      "no-console": "off"
+    }
+  },
+  "husky": {
+    "hooks": {
+      "pre-commit": "npm run lint"
+    }
+  },
+  "dependencies": {
+    "body-parser": "1.19.0",
+    "cookie-parser": "1.4.5",
+    "express": "4.17.1",
+    "jsonwebtoken": "8.5.1",
+    "ws": "7.4.0"
+  },
+  "devDependencies": {
+    "eslint": "^7.17.0",
+    "eslint-config-airbnb-base": "^14.2.1",
+    "eslint-plugin-import": "^2.22.1",
+    "husky": "^4.3.0",
+    "nodemon": "2.0.6"
+  }
+}
+
+
+========== FILE: code-cafe-backend/routes/auth.js ==========
+const jwt = require('jsonwebtoken');
+const { Router } = require('express');
+
+const { cookieName, secret } = require('../config');
+
+const authRoutes = Router();
+const TWELVE_HOURS = 12 * 60 * 60 * 1000;
+
+authRoutes.get('/current-user', (req, res) => {
+  const cookie = req.cookies[cookieName];
+  if (cookie) {
+    try {
+      const user = jwt.verify(cookie, secret, { algorithm: 'HS256' });
+      res.json(user);
+    } catch (error) {
+      res.json({});
+    }
+  } else {
+    res.json({});
+  }
+});
+
+authRoutes.post('/login', (req, res) => {
+  const { username, password } = req.body;
+  if (username && password === 'pass') {
+    const user = { access: ['guest', 'Guest'].includes(username) ? '' : 'associate', username };
+    console.log(secret);
+    const newToken = jwt.sign(user, secret, { algorithm: 'HS256' });
+    console.log(newToken);
+    res.cookie(cookieName, newToken, { maxAge: TWELVE_HOURS, httpOnly: true });
+    res.json(user);
+  } else {
+    res.status(401).json({ error: 'Incorrect Username or Password.' });
+  }
+});
+
+authRoutes.post('/logout', (req, res) => {
+  res.cookie(cookieName, '', { maxAge: TWELVE_HOURS, httpOnly: true });
+  res.send('Logged out');
+});
+
+module.exports = authRoutes;
+
+
+========== FILE: code-cafe-backend/routes/employees.js ==========
+const { Router } = require('express');
+
+const employeeRoutes = Router();
+
+const currentEmployeesOfTheMonth = ['ashley', 'loren'];
+
+employeeRoutes.get('/isEmployeeOfTheMonth', (req, res) => {
+  const name = req?.query?.name?.toLowerCase() || '';
+  const result = currentEmployeesOfTheMonth.includes(name);
+  res.json({ isEmployeeOfTheMonth: result });
+});
+
+module.exports = employeeRoutes;
+
+========== FILE: code-cafe-backend/routes/index.js ==========
+const { Router } = require('express');
+
+const authRoutes = require('./auth');
+const itemRoutes = require('./items');
+const orderRoutes = require('./orders');
+const employeeRoutes = require('./employees');
+
+const routes = Router();
+
+routes.use('/api/auth', authRoutes);
+routes.use('/api/items', itemRoutes);
+routes.use('/api/orders', orderRoutes);
+routes.use('/api/employees', employeeRoutes);
+
+module.exports = routes;
+
+
+========== FILE: code-cafe-backend/routes/items.js ==========
+const { Router } = require('express');
+
+const itemRoutes = Router();
+
+itemRoutes.get('/', (req, res) => {
+  setTimeout(
+    () => res.json([
+      {
+        itemId: 'coffee',
+        imageId: 'coffee',
+        title: 'Coffee',
+        price: 0.99,
+        description: '',
+        salePrice: 0,
+      },
+      {
+        itemId: 'cookie',
+        imageId: 'cookie',
+        title: 'Cookie',
+        price: 1,
+        description: 'May contain nuts.',
+        salePrice: 0.50,
+      },
+      {
+        itemId: 'croissant',
+        imageId: 'croissant',
+        title: 'Croissant',
+        price: 2.50,
+      },
+      {
+        itemId: 'cupcake',
+        imageId: 'cupcake',
+        title: 'Cupcake',
+        price: 3,
+      },
+      {
+        itemId: 'french-press',
+        imageId: 'french-press',
+        title: 'French Press',
+        price: 1.75,
+      },
+      {
+        itemId: 'iced-coffee',
+        imageId: 'iced-coffee',
+        title: 'Iced Coffee',
+        price: 1.25,
+      },
+      {
+        itemId: 'latte',
+        imageId: 'latte',
+        title: 'Latte',
+        price: 2,
+      },
+      {
+        itemId: 'milk',
+        imageId: 'milk',
+        title: 'Milk',
+        price: 0.50,
+      },
+      {
+        itemId: 'sandwich',
+        imageId: 'sandwich',
+        title: 'Sandwich',
+        price: 6,
+      },
+      {
+        itemId: 'tea',
+        imageId: 'tea',
+        title: 'Tea',
+        price: 1.50,
+      },
+    ]),
+    // Adds a fake server side delay
+    500,
+  );
+});
+
+module.exports = itemRoutes;
+
+
+========== FILE: code-cafe-backend/routes/orders.js ==========
+const { Router } = require('express');
+const WebSocket = require('ws');
+
+const authMiddleware = require('../middleware/authMiddleware');
+const webSocketServer = require('../webSocketServer');
+const orderData = require('../data/orders');
+
+const sendOrders = () => {
+  webSocketServer.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify(orderData.getOrders()));
+    }
+  });
+};
+
+webSocketServer.on('connection', (ws) => {
+  ws.send(JSON.stringify(orderData.getOrders()));
+});
+
+const orderRoutes = Router();
+orderRoutes.route('/')
+  .post((req, res) => {
+    const order = req.body;
+    const result = orderData.createOrder(order);
+    if (!result.success) {
+      res.status(400).send(result);
+    } else {
+      res.status(201).send();
+      sendOrders();
+    }
+  })
+  .delete((req, res) => {
+    orderData.deleteOrders();
+    res.send('deleted all orders');
+    sendOrders();
+  })
+  .get((req, res) => {
+    res.json(orderData.getOrders());
+  });
+
+// Routes for a single model
+orderRoutes.route('/:id')
+  .get((req, res) => {
+    const order = orderData.getOrders().find(({ id }) => id === req.params.id);
+    if (order) {
+      res.json(order);
+    } else {
+      res.status(404).send('No order found');
+    }
+  })
+  .put(authMiddleware, (req, res) => {
+    if (!orderData.getOrders().some(({ id }) => id === req.params.id)) {
+      res.status(404).send();
+    } else {
+      const editedOrder = req.body;
+      const result = orderData.editOrder(req.params.id, editedOrder);
+      if (!result.success) {
+        res.status(400).send(result);
+      } else {
+        res.json(result.order);
+        sendOrders();
+      }
+    }
+  })
+  .delete(authMiddleware, (req, res) => {
+    if (!orderData.getOrders().some(({ id }) => id === req.params.id)) {
+      res.status(404).send();
+    } else {
+      orderData.deleteOrder(req.params.id);
+      res.json({ message: `Successfully deleted coffee order ${req.params.id}` });
+      sendOrders();
+    }
+  });
+
+module.exports = orderRoutes;
+
+
+========== FILE: code-cafe-backend/webSocketServer.js ==========
+const WebSocket = require('ws');
+
+module.exports = new WebSocket.Server({ noServer: true });
+
+
+========== FILE: src/App.css ==========
+.App {
+  text-align: center;
+}
+
+.App-logo {
+  height: 40vmin;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .App-logo {
+    animation: App-logo-spin infinite 20s linear;
+  }
+}
+
+.App-header {
+  background-color: #282c34;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(10px + 2vmin);
+  color: white;
+}
+
+.App-link {
+  color: #61dafb;
+}
+
+@keyframes App-logo-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+
+========== FILE: src/App.js ==========
+import axios from 'axios';
+import { useEffect, useReducer, useState } from 'react';
+import {
+  BrowserRouter as Router,
+  Routes,
+  Route,
+} from 'react-router-dom';
+import DetailItem from './components/DetailItem';
+import Cart from './components/Cart';
+import Details from './components/Details';
+import Header from './components/Header';
+import Home from './components/Home';
+import NotFound from './components/NotFound';
+import { cartReducer, CartTypes, initialCartState } from './reducers/cartReducer';
+
+const storageKey = 'cart';
+
+function App() {
+  const [items, setItems] = useState([]);
+  const [cart, dispatch] = useReducer(
+    cartReducer,
+    initialCartState,
+    (initalState) => {
+      try {
+        const storedCart = JSON.parse(localStorage.getItem(storageKey));
+        return storedCart || initalState;
+      } catch (error) {
+        console.log('Error parsing cart', error);
+        return initalState;
+      }
+    },
+  );
+  const addToCart = (itemId) => {
+    dispatch({ type: CartTypes.ADD, itemId });
+  }
+
+  useEffect(() => {
+    localStorage.setItem(storageKey, JSON.stringify(cart));
+  }, [cart]);
+
+  useEffect(() => {
+    axios.get('/api/items')
+      .then((result) => setItems(result.data))
+      .catch(console.error);
+  }, []);
+
+  return (
+    <Router>
+      <Header cart={cart} />
+      {items.length === 0 ? <div>Loading...</div>
+        : (
+          <Routes>
+            <Route
+              path="/cart"
+              element={<Cart cart={cart} dispatch={dispatch} items={items} />} />
+            <Route path="/details" element={<Details items={items} />} >
+              <Route
+                path=":id"
+                element={<DetailItem items={items} addToCart={addToCart} />} />
+              <Route index element={<div>No Item Selected</div>} />
+            </Route>
+            <Route path="/" element={<Home items={items} />} />
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        )}
+    </Router>
+  );
+}
+
+export default App;
+
+
+========== FILE: src/App.test.js ==========
+import { render, screen } from '@testing-library/react';
+import App from './App';
+
+test('renders learn react link', () => {
+  render(<App />);
+  const linkElement = screen.getByText(/learn react/i);
+  expect(linkElement).toBeInTheDocument();
+});
+
+
+========== FILE: src/components/Alert.css ==========
+.alert-component {
+    position: relative;
+    background: #adc6a8;
+    display: none;
+    align-items: center;
+    width: 100%;
+    max-height: 0;
+    transition: .3s all ease;
+    border-radius: 4px;
+    overflow: hidden;
+    padding: 10px;
+    box-sizing: border-box;
+}
+
+.alert-component.visible {
+    display: block;
+    max-height: 900px;
+}
+
+
+========== FILE: src/components/Cart.css ==========
+.cart-component {
+  padding: 0 20px;
+  font-size: 18px;
+}
+
+.cart-component h2 {
+  margin: 50px 0 20px 0;
+  font-size: 36px;
+  font-weight: normal;
+}
+
+.cart-component th,
+.cart-component td {
+  text-align: left;
+  padding-right: 20px;
+  padding-bottom: 20px;
+}
+
+.cart-component td button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #CC8B18;
+  border-radius: 100%;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  font-weight: bold;
+  color: white;
+}
+
+.cart-component label {
+  display: flex;
+  flex-direction: column;
+  font-size: 18px;
+  font-weight: bold;
+  margin-bottom: 15px;
+}
+
+.cart-component input {
+  border-radius: 5px;
+  border: 1px solid rgba(151, 151, 151, 1);
+  opacity: 1;
+  background-color: rgba(255, 255, 255, 1);
+  font-size: 18px;
+  padding: 4px;
+  margin-top: 5px;
+}
+
+.cart-component form button {
+  border-radius: 26px;
+  background-color: #674836;
+  color: white;
+  border: none;
+  width: 150px;
+  height: 43px;
+  font-size: 21px;
+  font-weight: bold;
+  cursor: pointer;
+  margin-top: 5px;
+}
+
+.cart-component form button:disabled {
+  opacity: 20%;
+  cursor: auto;
+}
+
+.cart-component form button:hover:enabled {
+  opacity: 75%;
+}
+
+.cart-component .warning {
+  margin-top: 5px;
+  color: red;
+}
+
+@media (min-width: 768px) {
+  .cart-component {
+    padding: 0 50px;
+  }
+
+  .cart-component input {
+    width: 50%;
+  }
+}
+
+========== FILE: src/components/Cart.js ==========
+import axios from 'axios';
+import PropTypes from 'prop-types';
+import { useRef, useState } from 'react';
+import ItemType from '../types/items';
+import CartRow from './CartRow';
+import './Cart.css';
+
+function Cart({ cart, dispatch, items }) {
+    const [name, setName] = useState('');
+    const [phone, setPhone] = useState('');
+    const [zipCode, setZipCode] = useState('');
+    const [isEmployeeOfTheMonth, setIsEmployeeOfTheMonth] = useState(false);
+    const debounceRef = useRef(null);
+    const zipRef = useRef(null);
+
+    const subTotal = isEmployeeOfTheMonth ? 0 : cart.reduce((acc, item) => {
+        const detailItem = items.find((i) => i.itemId === item.itemId);
+        const itemPrice = detailItem.salePrice ?? detailItem.price;
+        return item.quantity * itemPrice + acc;
+    }, 0);
+
+    const taxPercentage = parseInt(zipCode.substring(0, 1) || '0', 10) + 1;
+    const taxRate = taxPercentage / 100;
+    const tax = subTotal * taxRate;
+    const total = subTotal + tax;
+    const isFormValid = zipCode.length === 5 && name.trim();
+
+    const submitOrder = (event) => {
+        event.preventDefault();
+        console.log('name', name);
+        console.log('phone', phone);
+        console.log('zipcode', zipCode);
+        axios.post('/api/orders', {
+            items: cart,
+            name,
+            phone,
+            zipCode,
+        });
+    };
+
+    const setFormattedPhone = (newNumber) => {
+        const digits = newNumber.replace(/\D/g, '');
+        let formatted = digits.substring(0, 3);
+        if (digits.length === 3 && newNumber[3] === '-') {
+            formatted = `${formatted}-`;
+        } else if (digits.length > 3) {
+            formatted = `${formatted}-${digits.substring(3, 6)}`;
+        }
+        if (digits.length === 6 && newNumber[7] === '-') {
+            formatted = `${formatted}-`;
+        } else if (digits.length > 6) {
+            formatted = `${formatted}-${digits.substring(6, 10)}`;
+        }
+
+        if (digits.length === 10) {
+            zipRef.current.focus();
+        }
+        setPhone(formatted);
+    };
+
+    const onNameChange = (newName) => {
+        setName(newName);
+        if (debounceRef.current) {
+            clearTimeout(debounceRef.current);
+        }
+        debounceRef.current = setTimeout(() => {
+            axios
+                .get(`/api/employees/isEmployeeOftheMonth?name=${newName}`)
+                .then((response) => setIsEmployeeOfTheMonth(
+                    response?.data?.isEmployeeOfTheMonth,
+                ))
+                .catch(console.error);
+        }, 300);
+    };
+
+    return (
+        <div className="cart-component">
+            <h2>Your Cart</h2>
+            {cart.length === 0 ? (
+                <div>Your cart is empty.</div>
+            ) : (
+                <>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Quantity</th>
+                                <th>Item</th>
+                                <th>Price</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {cart.map((item) => (
+                                <CartRow
+                                    key={item.itemId}
+                                    cartItem={item}
+                                    items={items}
+                                    dispatch={dispatch}
+                                />
+                            ))}
+                        </tbody>
+                    </table>
+                    <div>
+                        Subtotal: $
+                        {subTotal.toFixed(2)}
+                    </div>
+                    {zipCode.length === 5
+                        ? (
+                            <>
+                                <div>
+                                    Tax: $
+                                    {tax.toFixed(2)}
+                                </div>
+                                <div>
+                                    Total: $
+                                    {total.toFixed(2)}
+                                </div>
+                            </>
+                        ) : (
+                            <div className="warning">Enter ZIP Code to get total</div>
+                        )}
+                    <h2>Checkout</h2>
+                    <form onSubmit={submitOrder}>
+                        <label htmlFor="name">
+                            Name
+                            <input
+                                id="name"
+                                type="text"
+                                value={name}
+                                onChange={(event) => onNameChange(event.target.value)}
+                                required
+                            />
+                        </label>
+                        <label htmlFor="phone">
+                            Phone
+                            <input
+                                id="phone"
+                                type="tel"
+                                value={phone}
+                                onChange={(event) => setFormattedPhone(event.target.value)}
+                                aria-label="Enter your phone number.
+                                After a phone number is entered,
+                                you will automatically be moved to the next field."
+                            />
+                        </label>
+                        <label htmlFor="zipcode">
+                            ZIP Code
+                            <input
+                                id="zipcode"
+                                type="text"
+                                maxLength={5}
+                                inputMode="numeric"
+                                value={zipCode}
+                                onChange={(event) => setZipCode(event.target.value)}
+                                required
+                                ref={zipRef}
+                            />
+                        </label>
+                        <button type="submit" disabled={!isFormValid}>
+                            Order Now
+                        </button>
+                    </form>
+                </>
+            )}
+        </div>
+    )
+}
+
+
+Cart.propTypes = {
+    cart: PropTypes.arrayOf(PropTypes.shape({
+        itemId: PropTypes.string.isRequired,
+        quantity: PropTypes.number.isRequired,
+    })).isRequired,
+    dispatch: PropTypes.func.isRequired,
+    items: PropTypes.arrayOf(ItemType).isRequired,
+};
+
+export default Cart;
+
+========== FILE: src/components/CartRow.js ==========
+import PropTypes from "prop-types";
+import ItemType from "../types/items";
+import { CartTypes } from "../reducers/cartReducer";
+
+function CartRow({ cartItem, dispatch, items }) {
+    const item = items.find((i) => i.itemId === cartItem.itemId);
+
+    const removeItemFromCart = () => {
+        dispatch({ type: CartTypes.REMOVE, itemId: item.itemId });
+    };
+
+    return (
+        <tr>
+            <td>{cartItem.quantity}</td>
+            <td>{item.title}</td>
+            <td>
+                $
+                {((item.salePrice ?? item.price) * cartItem.quantity).toFixed(2)}
+            </td>
+            <td>
+                <button
+                    type="button"
+                    onClick={removeItemFromCart}
+                >
+                    X
+                </button>
+            </td>
+        </tr>
+    )
+}
+
+CartRow.propTypes = {
+    cartItem: PropTypes.shape({
+        itemId: PropTypes.string.isRequired,
+        quantity: PropTypes.number.isRequired,
+    }).isRequired,
+    items: PropTypes.arrayOf(ItemType).isRequired,
+};
+
+export default CartRow;
+
+========== FILE: src/components/DetailItem.css ==========
+.detail-item-component {
+    display: flex;
+    flex-direction: column;
+    padding: 40px 20px;
+}
+
+.detail-item-component img {
+    width: 250px;
+    height: 250px;
+    filter: invert(75%);
+}
+
+.detail-item-component h2 {
+    font-size: 36px;
+    font-weight: normal;
+    margin: 0;
+}
+
+.detail-item-component h6 {
+    margin: 0;
+}
+
+.detail-item-component div {
+    font-size: 36px;
+    font-weight: bold;
+    margin-top: 20px;
+}
+
+.detail-item-component button {
+    width: max-content;
+    background-color: #674836;
+    color: white;
+    font-size: 26px;
+    font-weight: bold;
+    padding: 10px 20px;
+    border-radius: 26px;
+    margin: 20px 0;
+    border: none;
+    cursor: pointer;
+}
+
+.detail-item-component button:hover {
+    opacity: 75%;
+}
+
+@media (min-width: 768px) {
+    .detail-item-component {
+        padding: 40px 50px;
+    }
+
+    .detail-item-component img {
+        width: 400px;
+        height: 400px;
+    }
+}
+
+========== FILE: src/components/DetailItem.js ==========
+import { useParams } from 'react-router-dom';
+import PropTypes from 'prop-types';
+import { itemImages } from '../items';
+import ItemType from '../types/items';
+import './DetailItem.css';
+
+function DetailItem({ addToCart, items }) {
+    const { id } = useParams();
+    const detailItem = items.find((item) => item.itemId === id);
+    
+    const addItemToCart = () => {
+        addToCart(detailItem.itemId);
+    };
+
+    return (
+        <div className="detail-item-component">
+            {detailItem ? (
+                <>
+            <img
+                className="details-image"
+                src={itemImages[detailItem.imageId]}
+                alt={detailItem.title}
+            />
+            <h2>{detailItem.title}</h2>
+            {detailItem.description && <h6>{detailItem.description}</h6>}
+            <div>
+                $
+                {(detailItem.salesPrice ?? detailItem.price).toFixed(2)}
+            </div>
+            <button 
+                type="button" 
+                onClick={addItemToCart}
+            >
+                Add to Cart
+            </button>
+                </> 
+            ) : <h2>Unknown Item</h2>}
+        </div>
+    );
+}
+
+DetailItem.propTypes = {
+    addToCart: PropTypes.func.isRequired,
+    items: PropTypes.arrayOf(ItemType).isRequired,
+};
+
+export default DetailItem;
+
+========== FILE: src/components/Details.css ==========
+.details-component {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+}
+
+.details-component > div:first-child {
+    padding: 0 20px;
+}
+
+.details-component-sidebar {
+    display: flex;
+    flex-direction: row;
+    column-gap: 20px;
+    position: fixed;
+    width: 100vw;
+    overflow: scroll;
+    bottom: 0;
+}
+
+.details-component-sidebar img {
+    height: 75px;
+    width: 75px;
+}
+
+.details-component-sidebar .thumbnail-component:last-child {
+    margin-right: 20px;
+}
+
+.details-component-sidebar .thumbnail-component:first-child {
+    margin-left: 20px;
+}
+
+.details-component-sidebar .thumbnail-component:nth-child(3n + 2) div {
+    background-color: #9BA699;
+}
+
+.details-component-sidebar .thumbnail-component:nth-child(3n + 3) div {
+    background-color: #3F3F40;
+}
+
+@media (min-width: 768px) {
+
+    .details-component {
+        flex-direction: row-reverse;
+        padding: 0 50px;
+    }
+
+    .details-component > div:first-child {
+        padding: 0 50px;
+        flex: 1;
+    }
+
+
+    .details-component-sidebar {
+        position: relative;
+        flex-direction: column;
+        row-gap: 32px;
+        width: 200px;
+        height: 100vh;
+        overflow: scroll;
+    }
+
+    .details-component-sidebar .thumbnail-component:last-child,
+    .details-component-sidebar .thumbnail-component:first-child   {
+        margin: 0;
+    }
+
+    .details-component-sidebar img {
+        height: 106px;
+        width: 106px;
+    }
+}
+
+========== FILE: src/components/Details.js ==========
+import PropTypes from 'prop-types';
+import { Outlet } from 'react-router-dom';
+import { itemImages } from '../items';
+import ItemType from '../types/items.js';
+import Thumbnail from './Thumbnail';
+import './Details.css';
+
+function Details({ items }) {
+    return (
+        <div className="details-component">
+            <Outlet />
+            <div className="details-component-sidebar">
+                {items.map((item) => (
+                    <Thumbnail
+                        key={item.itemId}
+                        image={itemImages[item.imageId]}
+                        title={item.title}
+                        itemId={item.itemId} />
+                ))}
+            </div>
+        </div>
+    );
+}
+
+Details.propTypes = {
+    items: PropTypes.arrayOf(ItemType).isRequired,
+};
+
+export default Details;
+
+========== FILE: src/components/Header.css ==========
+.header-component {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: flex-start;
+    margin-bottom: 10px;
+    box-shadow: 0px 9px 13px rgb(0 0 0 / 5%);
+    padding: 0 20px;
+}
+
+.header-component img {
+    height: 50px;
+    width: 50px;
+}
+
+.header-component h1 {
+    font-size: 36px;
+    font-weight: 700;
+    color: #674836;
+    margin-left: 15px;
+}
+
+.header-component p {
+    color: #674836;
+}
+
+.header-component a {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    text-decoration: none;
+}
+
+.header-component .menu {
+    display: flex;
+    width: 100%;
+    justify-content: flex-end;
+    margin-bottom: 10px;
+}
+
+.header-component .menu a {
+    position: relative;
+    text-decoration: underline;
+    font-size: 24px;
+    color: #674836;
+}
+
+.header-component .menu img {
+    height: 40px;
+    width: 40px;
+}
+
+.header-component .menu a > img {
+    margin-right: 8px;
+}
+
+.header-component .menu .badge {
+    position: absolute;
+    height: 18px;
+    width: 18px;
+    border-radius: 100%;
+    font-size: 14px;
+    background-color: #CC8B18;
+    color: #FFF;
+    font-weight: normal;
+    right: 2px;
+    top: calc(50% - 22px);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+
+@media (min-width: 768px) {
+    .header-component {
+        flex-direction: row;
+        align-items: center;
+        padding: 0 50px;
+    }
+
+    .header-component img {
+        height: 60px;
+        width: 60px;
+    }
+
+    .header-component .menu {
+        width: auto;
+        flex-grow: 1;
+        height: 100%;
+        margin: 0;
+    }
+}
+
+
+========== FILE: src/components/Header.js ==========
+import { Link } from 'react-router-dom';
+import PropTypes from 'prop-types';
+import CoffeeLogo from '../images/logo.svg';
+import CartIcon from '../images/cart.svg';
+import './Header.css';
+
+function Header({ cart }) {
+    const cartQuantity = cart.reduce((acc, item) => acc + item.quantity, 0);
+    return (
+        <header className='header-component'>
+            <Link to="/">
+                <img src={CoffeeLogo} alt="coffee logo" />
+                <h1>Code Café</h1>
+            </Link>
+            <div className="menu">
+                <Link to="/cart">
+                    <img src={CartIcon} alt="cart" />
+                    <div className="badge">{cartQuantity}</div>
+                </Link>
+            </div>
+        </header>
+    )
+}
+
+Header.propTypes = {
+    cart: PropTypes.arrayOf(PropTypes.shape({
+        itemId: PropTypes.string.isRequired,
+        quantity: PropTypes.number.isRequired,
+    })).isRequired,
+};
+
+export default Header;
+
+========== FILE: src/components/Home.css ==========
+.home-component {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    grid-gap: 32px 10px;
+    padding: 32px 20px;
+}
+
+.home-component .thumbnail-component:nth-child(3n + 2) div {
+    background-color: #9ba699;
+}
+
+.home-component .thumbnail-component:nth-child(3n + 3) div {
+    background-color: #3F3F40;
+}
+
+@media (min-width: 768px) {
+    .home-component {
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        padding: 40px 50px;
+        grid-gap: 40px 15px;
+    }
+}
+
+========== FILE: src/components/Home.js ==========
+import PropTypes from 'prop-types';
+import Thumbnail from './Thumbnail';
+import { itemImages } from '../items';
+import './Home.css';
+import ItemType from '../types/items';
+
+function Home({ items }) {
+    return (
+        <div className="home-component">
+            {items.map((item) => (
+                <Thumbnail
+                    key={item.itemId}
+                    itemId={item.itemId}
+                    image={itemImages[item.imageId]}
+                    title={item.title}
+                />
+            ))}
+        </div>
+    );
+}
+
+Home.propTypes = {
+    items: PropTypes.arrayOf(
+        ItemType
+    ).isRequired,
+};
+
+export default Home;
+
+
+========== FILE: src/components/Login.css ==========
+.login-component {
+  padding: 0 20px;
+}
+
+.login-component h2 {
+  margin: 50px 0 20px 0;
+  font-size: 36px;
+  font-weight: normal;
+}
+
+.login-component label {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 20px;
+  font-size: 18px;
+}
+
+.login-component form input {
+  margin-top: 5px;
+  padding: 5px 2px;
+  font-size: 18px;
+  border: 1px solid rgb(151, 151, 151);
+  border-radius: 5px;
+}
+
+.login-component button {
+  border-radius: 26px;
+  background-color: #674836;
+  color: white;
+  border: none;
+  width: 150px;
+  height: 43px;
+  font-size: 21px;
+  font-weight: bold;
+  cursor: pointer;
+  margin-top: 5px;
+}
+
+.login-component button:hover {
+  opacity: 75%;
+}
+
+@media (min-width: 768px) {
+  .login-component {
+    padding: 0 50px;
+  }
+
+  .login-component input {
+    width: 50%;
+  }
+}
+
+========== FILE: src/components/NotFound.css ==========
+.not-found-component {
+    padding: 20px;
+}
+
+.not-found-component h2 {
+    margin-top: 0;
+}
+
+.not-found-component a {
+    color: #674836;
+}
+
+========== FILE: src/components/NotFound.js ==========
+import { Link } from 'react-router-dom';
+import './NotFound.css';
+
+function NotFound() {
+  return (
+    <div className="not-found-component">
+      <h2>Page Not Found</h2>
+      <Link to="/">Return Home</Link>
+    </div>
+  );
+}
+
+export default NotFound;
+
+========== FILE: src/components/Orders.css ==========
+.orders-component {
+  padding: 0 20px;
+}
+
+.orders-component h2 {
+  margin: 50px 0 28px 0;
+  font-size: 36px;
+  font-weight: normal;
+}
+
+.orders-component table {
+  font-size: 18px;
+  font-weight: 400;
+  margin-bottom: 18px;
+}
+
+.orders-component th {
+  text-align: start;
+  padding-right: 32px;
+}
+
+.orders-component th,
+.orders-component td {
+  padding-bottom: 10px;
+  min-width: 130px;
+}
+
+.orders-component button {
+  margin-bottom: 24px;
+}
+
+.orders-component .order {
+  border-bottom: 1px solid rgb(216, 216, 216);
+  margin-bottom: 24px;
+}
+
+.orders-component button {
+  border-radius: 26px;
+  background-color: rgb(204, 139, 24);
+  color: white;
+  border: none;
+  width: 150px;
+  height: 43px;
+  font-size: 21px;
+  font-weight: bold;
+  cursor: pointer;
+  margin-top: 5px;
+}
+
+.orders-component button:hover {
+  opacity: 75%;
+}
+
+@media (min-width: 768px) {
+  .orders-component {
+    padding: 0 50px;
+  }
+}
+
+========== FILE: src/components/Thumbnail.css ==========
+.thumbnail-component {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    text-decoration: none;
+    color: black;
+}
+
+.thumbnail-component div {
+    background-color: #B9A28D;
+    border-radius: 8px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 20px 40px;
+}
+
+.thumbnail-component img {
+    width: 106px;
+    height: 106px;
+    transition: transform 0.3s ease;
+}
+
+.thumbnail-component p {
+    display: flex;
+    width: 100%;
+    justify-content: center;
+    align-items: center;
+    margin: 9px 0 0;
+    font-size: 21px;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.thumbnail-component:hover img {
+    transform: scale(1.2);
+}
+
+========== FILE: src/components/Thumbnail.js ==========
+import './Thumbnail.css';
+import PropTypes from 'prop-types';
+import { Link } from 'react-router-dom';
+
+
+function Thumbnail({ itemId, image, title }) {
+    return (
+        <Link
+            className="thumbnail-component"
+            to={`/details/${itemId}`}
+        >
+            <div>
+                <img src={image} alt={title} />
+            </div>
+            <p>{title}</p>
+        </Link>
+
+    );
+}
+
+Thumbnail.propTypes = {
+    itemId: PropTypes.string.isRequired,
+    image: PropTypes.string.isRequired,
+    title: PropTypes.string.isRequired,
+};
+
+export default Thumbnail;
+
+========== FILE: src/components/UserDetails.css ==========
+.user-details-component {
+  display: flex;
+  align-items: center;
+}
+
+.user-details-component div {
+  display: flex;
+  align-items: center;
+}
+
+.user-details-component a {
+  color: #674836;
+  font-size: 24px;
+  text-decoration: underline;
+  cursor: pointer;
+  display: flex;
+  justify-content: flex-end;
+  min-width: 40px;
+  margin-left: 10px;
+}
+
+.user-details-component button {
+  background-color: #674836;
+  color: white;
+  font-size: 18px;
+  font-weight: bold;
+  padding: 10px 20px;
+  border-radius: 26px;
+  border: none;
+  cursor: pointer;
+  min-width: 32px;
+  margin-left: 16px;
+}
+
+.user-details-component p {
+  display: none;
+  margin: 0 10px 0 5px;
+  font-size: 24px;
+}
+
+.user-details-component img {
+  margin-left: 16px;
+}
+
+@media (min-width: 768px) {
+
+  .user-details-component a {
+    margin-left: 40px;
+  }
+
+  .user-details-component p {
+    display: block;
+    margin: 0 40px 0 5px;
+  }
+
+  .user-details-component button {
+    min-width: 100px;
+    margin-left: 0;
+  }
+
+  .user-details-component img {
+    margin-left: 40px;
+  }
+}
+
+========== FILE: src/index.css ==========
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
+    monospace;
+}
+
+
+========== FILE: src/index.js ==========
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import './index.css';
+import App from './App';
+import reportWebVitals from './reportWebVitals';
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+// If you want to start measuring performance in your app, pass a function
+// to log results (for example: reportWebVitals(console.log))
+// or send to an analytics endpoint. Learn more: https://bit.ly/CRA-vitals
+reportWebVitals();
+
+
+========== FILE: src/items/index.js ==========
+import Croissant from './croissant.svg';
+import Coffee from './coffee.svg';
+import Cookie from './cookie.svg';
+import Cupcake from './cupcake.svg';
+import FrenchPress from './french-press.svg';
+import IcedCoffee from './iced-coffee.svg';
+import Latte from './latte.svg';
+import Milk from './milk.svg';
+import Sandwich from './sandwich.svg';
+import Tea from './tea.svg';
+
+export const itemImages = {
+  coffee: Coffee,
+  cookie: Cookie,
+  croissant: Croissant,
+  cupcake: Cupcake,
+  'french-press': FrenchPress,
+  'iced-coffee': IcedCoffee,
+  latte: Latte,
+  milk: Milk,
+  sandwich: Sandwich,
+  tea: Tea,
+};
+
+export const items = [
+  {
+    itemId: 'coffee',
+    imageId: 'coffee',
+    title: 'Drip Coffee',
+    price: 1,
+    description: '',
+    salePrice: 0,
+  },
+  {
+    itemId: 'cookie',
+    imageId: 'cookie',
+    title: 'Cookie',
+    price: 0.99,
+    description: 'May contain nuts.',
+    salePrice: 0.50,
+  },
+  {
+    itemId: 'croissant',
+    imageId: 'croissant',
+    title: 'Croissant',
+    price: 1.50,
+  },
+  {
+    itemId: 'cupcake',
+    imageId: 'cupcake',
+    title: 'Cupcake',
+    price: 2.50,
+  },
+  {
+    itemId: 'french-press',
+    imageId: 'french-press',
+    title: 'French Press',
+    price: 1,
+  },
+  {
+    itemId: 'iced-coffee',
+    imageId: 'iced-coffee',
+    title: 'Iced Coffee',
+    price: 1.25,
+  },
+  {
+    itemId: 'latte',
+    imageId: 'latte',
+    title: 'Latte',
+    price: 1.75,
+  },
+  {
+    itemId: 'milk',
+    imageId: 'milk',
+    title: 'Chocolate Milk',
+    price: 0.50,
+  },
+  {
+    itemId: 'sandwich',
+    imageId: 'sandwich',
+    title: 'Sandwich',
+    price: 6,
+  },
+  {
+    itemId: 'tea',
+    imageId: 'tea',
+    title: 'Tea',
+    price: 1,
+  },
+];
+
+
+========== FILE: src/reducers/cartReducer.js ==========
+export const initialCartState = [];
+
+const findItem = (cart, itemId) => cart.find((item) => item.itemId === itemId);
+
+export const CartTypes = {
+    ADD: 'ADD',
+    REMOVE: 'REMOVE'
+};
+
+export const cartReducer = (state, action) => {
+    switch (action.type) {
+        case CartTypes.ADD:
+            if (findItem(state, action.itemId)) {
+                return state.map((item) => (item.itemId === action.itemId) 
+                ? { ...item, quantity: item.quantity + 1 } 
+                : item);
+            }
+            return [
+                ...state,
+                {
+                    itemId: action.itemId,
+                    quantity: 1,
+                },
+            ];
+        case CartTypes.REMOVE:
+            return state.filter((item) => item.itemId !== action.itemId);
+        default:
+            throw new Error(`Invalid action type: ${action.type}`);
+    }
+};
+
+========== FILE: src/reportWebVitals.js ==========
+const reportWebVitals = onPerfEntry => {
+  if (onPerfEntry && onPerfEntry instanceof Function) {
+    import('web-vitals').then(({ getCLS, getFID, getFCP, getLCP, getTTFB }) => {
+      getCLS(onPerfEntry);
+      getFID(onPerfEntry);
+      getFCP(onPerfEntry);
+      getLCP(onPerfEntry);
+      getTTFB(onPerfEntry);
+    });
+  }
+};
+
+export default reportWebVitals;
+
+
+========== FILE: src/setupTests.js ==========
+// jest-dom adds custom jest matchers for asserting on DOM nodes.
+// allows you to do things like:
+// expect(element).toHaveTextContent(/react/i)
+// learn more: https://github.com/testing-library/jest-dom
+import '@testing-library/jest-dom';
+
+
+========== FILE: src/types/items.js ==========
+import PropTypes from 'prop-types';
+
+const ItemType = PropTypes.shape({
+    itemId: PropTypes.string.isRequired,
+    imageId: PropTypes.string.isRequired,
+    title: PropTypes.string.isRequired,
+    price: PropTypes.number.isRequired,
+    description: PropTypes.string,
+    salePrice: PropTypes.number,
+});
+
+export default ItemType;
