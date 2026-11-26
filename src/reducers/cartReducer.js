@@ -4,7 +4,8 @@ const findItem = (cart, itemId) => cart.find((item) => item.itemId === itemId);
 
 export const CartTypes = {
     ADD: 'ADD',
-    REMOVE: 'REMOVE'
+    EMPTY: 'EMPTY',
+    REMOVE: 'REMOVE',
 };
 
 export const cartReducer = (state, action) => {
@@ -22,6 +23,8 @@ export const cartReducer = (state, action) => {
                     quantity: 1,
                 },
             ];
+            case CartTypes.EMPTY:
+                return [];
         case CartTypes.REMOVE:
             return state.filter((item) => item.itemId !== action.itemId);
         default:
