@@ -1,6 +1,6 @@
 import axios from 'axios';
 import PropTypes from 'prop-types';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import ItemType from '../types/items';
 import CartRow from './CartRow';
 import './Cart.css';
@@ -24,8 +24,14 @@ function Cart({ cart, dispatch, items }) {
         return item.quantity * itemPrice + acc;
     }, 0);
 
-    const taxPercentage = parseInt(zipCode.substring(0, 1) || '0', 10) + 1;
-    const taxRate = taxPercentage / 100;
+    // Avoid extra calculations that could be expensive, prevent unecessary executions of code like when name is typed for each character
+    const taxRate = useMemo(
+        () => {
+            const taxPercentage = parseInt(zipCode.substring(0, 1) || '0', 10) + 1;
+            return taxPercentage / 100;
+        },
+        [zipCode],
+    );
     const tax = subTotal * taxRate;
     const total = subTotal + tax;
     const isFormValid = zipCode.length === 5 && name.trim();

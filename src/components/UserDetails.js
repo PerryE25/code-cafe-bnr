@@ -22,6 +22,10 @@ function UserDetails() {
             { currentUser.username
                 ? (
                     <div>
+                        {/* react doenst render null so only associates will see it */}
+                        {currentUser.access === 'associate'
+                            ? <Link to="/orders">Orders</Link>
+                            : null}
                         <img src={Profile} alt="profile" />
                         <p>{currentUser.username}</p>
                         <button type="button" onClick={logout}>
